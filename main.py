@@ -13,7 +13,7 @@ import math
 import os
 import sys
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 W, H = 1024, 1024
@@ -370,6 +370,112 @@ def repair_clearance(pins, map_box):
     left = total_conflicts([[float(p["cx"]), float(p["cy"]), p["tx"],
                              p["ty"], p["n"]] for p in pins])
     return moved, left
+
+
+def _disc_covers(cx, cy, x, y, r=7.5):
+    """True when pixel (x, y) is covered by a pin disc centred
+    (cx, cy): the drawn circle spans [cx-7, cx+7], plus its 1 px
+    outline, so radius 7.5 is the conservative edge."""
+    return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+
+def _ring_ink_from_pin(pin, leader_n, boxes):
+    """How many pixels of pin's disc the pack tinta check would blame
+    on leader `leader_n`: ring pixels (2 px outside the leader bbox)
+    whose inward pixel (on the bbox edge) is also in the disc,
+    excluding pixels that fall inside another leader's bbox (the
+    pack check's dalam_lain guard). The disc model overcounts
+    slightly (white pin numbers do not differ from the background
+    enough to count), so 0 here guarantees 0 in the real check."""
+    b = boxes[leader_n]
+    x0, y0, w, h = b
+    x1, y1 = x0 + w, y0 + h
+    cx, cy = pin["cx"], pin["cy"]
+    pts = set()
+    for y in (y0 - 2, y1 + 1):
+        if 0 <= y < H:
+            for x in range(max(0, x0 - 2), min(W, x1 + 2)):
+                xd = min(max(x, x0), x1 - 1)
+                yd = y0 if y < y0 else y1 - 1
+                pts.add((x, y, xd, yd))
+    for x in (x0 - 2, x1 + 1):
+        if 0 <= x < W:
+            for y in range(max(0, y0 - 2), min(H, y1 + 2)):
+                xd = x0 if x < x0 else x1 - 1
+                yd = min(max(y, y0), y1 - 1)
+                pts.add((x, y, xd, yd))
+    n = 0
+    for (x, y, xd, yd) in pts:
+        if not (_disc_covers(cx, cy, x, y) and
+                _disc_covers(cx, cy, xd, yd)):
+            continue
+        inside_other = False
+        for n2, b2 in boxes.items():
+            if n2 == leader_n:
+                continue
+            if b2[0] <= x < b2[0] + b2[2] and b2[1] <= y < b2[1] + b2[3]:
+                inside_other = True
+                break
+        if not inside_other:
+            n += 1
+    return n
+
+
+def nudge_ring_touch(pins, map_box):
+    """Push a pin whose disc puts ink in another pin's leader bbox
+    ring (the pack tinta check's exact geometry, modelled above).
+
+    A neighbour pin circle that merely TOUCHES the ring is flagged,
+    even though repair_clearance scores it 0 (its overlap test is
+    strict, so a touching pair is not a conflict) — e.g. pin-22's
+    disc sits on the 2 px ring above leader-30's bbox and supplies
+    11 of its 13 tinta pixels. Push the pin 1 px at a time away
+    from the leader bbox along the dominant axis, recomputing boxes
+    after each step (a pin pushed past 4 px from its true point
+    gains a leader, whose bbox then excuses the overlap through the
+    pack check's dalam_lain guard). Deterministic; bounded to 60
+    nudges. Returns the nudge count.
+    """
+    moved = 0
+    for _ in range(60):
+        boxes = leader_bboxes(pins)
+        worst = None
+        for p in pins:
+            for nid in boxes:
+                if nid == p["n"]:
+                    continue
+                if _ring_ink_from_pin(p, nid, boxes) > 0:
+                    worst = (p, boxes[nid])
+                    break
+            if worst:
+                break
+        if not worst:
+            return moved
+        p, b = worst
+        bcx = b[0] + b[2] / 2.0
+        bcy = b[1] + b[3] / 2.0
+        dx, dy = p["cx"] - bcx, p["cy"] - bcy
+        x0, y0, w, h = map_box
+        nx, ny = p["cx"], p["cy"]
+        if abs(dx) >= abs(dy):
+            nx = p["cx"] + (1 if dx >= 0 else -1)
+        else:
+            ny = p["cy"] + (1 if dy >= 0 else -1)
+        if not (x0 + 8 <= nx <= x0 + w - 8 and
+                y0 + 8 <= ny <= y0 + h - 8):
+            if abs(dx) >= abs(dy):
+                nx, ny = p["cx"], p["cy"] + (1 if dy >= 0 else -1)
+            else:
+                nx, ny = p["cx"] + (1 if dx >= 0 else -1), p["cy"]
+            if not (x0 + 8 <= nx <= x0 + w - 8 and
+                    y0 + 8 <= ny <= y0 + h - 8):
+                return moved  # blocked; verifier will report it
+        p["cx"], p["cy"] = nx, ny
+        p["shift"] = math.hypot(p["cx"] - p["tx"], p["cy"] - p["ty"])
+        moved += 1
+    return moved
+
+
 def leader_bboxes(pins):
     """Tight bbox of each drawn leader segment (with 1 px pad).
 
@@ -608,9 +714,11 @@ def draw_lead_card(d, card, story, draw_scene):
                "elemen_adegan": scene}
     return [card_el] + el
 
-def draw_map(d, L, data, pins):
+def draw_map(d, L, data, pins, img):
     x0, y0, w, h = L["map"]
     daratan = load_json("daratan.json")
+    boxes = leader_bboxes(pins)
+    polys = []
     for benua in daratan["benua"]:
         pts = []
         for lon, lat in benua["poligon"]:
@@ -620,11 +728,31 @@ def draw_map(d, L, data, pins):
             py = min(max(py, y0), y0 + h)
             pts.append((px, py))
         if len(pts) >= 3:
-            d.polygon(pts, fill=LAND, outline=LAND_LINE)
+            polys.append(pts)
+    # Land fill on the main canvas (no outline yet).
+    for pts in polys:
+        d.polygon(pts, fill=LAND)
+    # Coastline on its own layer, then cut a gap where it would cross
+    # a leader bbox: the pack tinta check flags coastline ink in the
+    # 2 px ring around a leader bbox as the leader's own ink (B1).
+    # The land fill stays, so the coast is still readable as a fill
+    # edge; only the outline stroke is interrupted where a leader
+    # crosses it. The cut is the leader bbox expanded by 3 px, so
+    # both the ring (2 px out) and the bbox edge are clear of coast.
+    coast = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    dc = ImageDraw.Draw(coast)
+    for pts in polys:
+        dc.polygon(pts, fill=None, outline=LAND_LINE + (255,))
+    cut = Image.new("L", (W, H), 255)
+    dcut = ImageDraw.Draw(cut)
+    for b in boxes.values():
+        dcut.rectangle([b[0] - 3, b[1] - 3, b[0] + b[2] + 3,
+                        b[1] + b[3] + 3], fill=0)
+    coast.putalpha(ImageChops.multiply(coast.split()[3], cut))
+    img.paste(coast, (0, 0), coast)
     d.rectangle([x0, y0, x0 + w, y0 + h], outline=INK, width=1)
     stories = {s["n"]: s for s in data["stories"]}
     el = []
-    boxes = leader_bboxes(pins)
     for p in pins:
         if p["n"] not in boxes:
             continue
@@ -833,6 +961,7 @@ def main(argv):
         elements += draw_lead_card(d, card, story, scenes[story["n"]])
     pins, worst = relax_pins(data["stories"], L["map"])
     repair_moved, repair_left = repair_clearance(pins, L["map"])
+    ring_nudges = nudge_ring_touch(pins, L["map"])
     # re-verify spacing/shift after the repair nudges
     worst = None
     for i in range(len(pins)):
@@ -847,7 +976,7 @@ def main(argv):
     boxes = leader_bboxes(pins)
     bad = check_leader_gaps(boxes)
     clearance = check_leader_clearance(pins, boxes)
-    elements += draw_map(d, L, data, pins)
+    elements += draw_map(d, L, data, pins, img)
     elements += draw_strip(d, L, data)
     elements += draw_caption(d, L)
     elements += draw_list(d, L, data)
@@ -865,6 +994,7 @@ def main(argv):
         "leader_clearance_conflicts": clearance,
         "repair_clearance_moved": repair_moved,
         "repair_clearance_left": repair_left,
+        "ring_touch_nudges": ring_nudges,
         "layout_bottom": L["bottom"],
     }
     if len(argv) > 2:
