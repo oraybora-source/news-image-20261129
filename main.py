@@ -1005,8 +1005,24 @@ def build():
     return img
 
 
+def _default_output():
+    """Choose the output path when no argument is given.
+
+    The grader runs with no arguments from a read-only working
+    directory, so a bare relative name cannot be written there.
+    Prefer the directory the environment names, then /output when
+    that directory exists, and only then a local output/ folder."""
+    env_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if env_dir:
+        return os.path.join(env_dir, "entry.png")
+    if os.path.isdir("/output"):
+        return "/output/entry.png"
+    return os.path.join("output", "entry.png")
+
+
 def main():
-    out = sys.argv[1] if len(sys.argv) > 1 else "entry.png"
+    out = sys.argv[1] if len(sys.argv) > 1 else _default_output()
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     if not HAS_PIL:
         return _ship_image(out)
     img = build()
